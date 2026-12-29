@@ -77,7 +77,7 @@ export interface WebsearchOptions {
   /** User agent sent when fetching (default {@link DEFAULT_USER_AGENT}). */
   userAgent?: string
   /** Fetch and simplify result pages (default true). When false, snippets only. */
-  fetchPages?: boolean
+  fetchPages?: boolean | string
 }
 
 /** Plugin options accepted from the config array form: `["opencode-websearch-localllm", opts]`. */
@@ -126,7 +126,7 @@ export function normalizeOptions(raw: WebsearchOptions = {}): NormalizedOptions 
     timeoutMs: pickPositiveInt(raw.timeoutMs, DEFAULT_TIMEOUT_MS),
     maxRedirects: pickPositiveInt(raw.maxRedirects, DEFAULT_MAX_REDIRECTS),
     userAgent: readString(raw.userAgent) ?? DEFAULT_USER_AGENT,
-    fetchPages: raw.fetchPages !== false,
+    fetchPages: raw.fetchPages !== false && raw.fetchPages !== "false" && raw.fetchPages !== "0" && raw.fetchPages !== "no",
   }
 }
 
@@ -171,26 +171,49 @@ async function lookupAddresses(hostname: string): Promise<string[]> {
   }
 }
 
-/** True when `ip` is in a private/loopback/link-local/reserved range. */
+/**
+ * True when `ip` is in a private/loopback/link-local/reserved range.
+ * Handles IPv4, IPv6 (with or without the URL brackets and zone ids), and
+ * IPv4-mapped IPv6 forms (`::ffff:1.2.3.4`, `::ffff:0102:0304`).
+ */
 export function isPrivateAddress(ip: string): boolean {
-  if (ip.includes(":")) {
-    const lower = ip.toLowerCase()
-    if (lower === "::" || lower === "::1") return true
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true // ULA
-    if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb"))
-      return true // link-local
-    if (lower.startsWith("fe80")) return true
+  let value = ip.trim().toLowerCase()
+  // Strip the brackets URLs add around IPv6 literals first, then any zone id
+  // (fe80::1%eth0) — zone stripping first would leave an unbalanced bracket.
+  if (value.startsWith("[")) value = value.slice(1)
+  if (value.endsWith("]")) value = value.slice(0, -1)
+  const zone = value.indexOf("%")
+  if (zone !== -1) value = value.slice(0, zone)
+
+  if (value.includes(":")) {
+    if (value === "::" || value === "::1") return true
+    // IPv4-mapped / IPv4-compatible IPv6: recurse into the embedded IPv4 address.
+    const tail = /^::(?:ffff:)?(.+)$/.exec(value)?.[1]
+    if (tail) {
+      if (/^\d+(?:\.\d+){3}$/.test(tail)) return isPrivateAddress(tail)
+      const hextets = tail.split(":")
+      const [h0, h1] = hextets
+      if (hextets.length === 2 && h0 && h1 && /^[0-9a-f]{1,4}$/.test(h0) && /^[0-9a-f]{1,4}$/.test(h1)) {
+        const high = parseInt(h0, 16)
+        const low = parseInt(h1, 16)
+        return isPrivateAddress(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`)
+      }
+    }
+    if (value.startsWith("fc") || value.startsWith("fd")) return true // ULA fc00::/7
+    if (/^fe[89ab][0-9a-f](?::|$)/.test(value)) return true // link-local fe80::/10
     return false
   }
-  const parts = ip.split(".").map((p) => Number(p))
+  const parts = value.split(".").map((p) => Number(p))
   if (parts.length !== 4 || parts.some((p) => Number.isNaN(p))) return true
-  const [a, b] = parts as [number, number, number, number]
+  const [a, b, c] = parts as [number, number, number, number]
   if (a === 10) return true
   if (a === 127) return true
   if (a === 0) return true
   if (a === 169 && b === 254) return true // link-local
   if (a === 172 && b >= 16 && b <= 31) return true
   if (a === 192 && b === 168) return true
+  if (a === 192 && b === 0 && c === 0) return true // IETF protocol assignments (192.0.0.0/24)
+  if (a === 198 && (b === 18 || b === 19)) return true // benchmarking (198.18.0.0/15)
   if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
   if (a >= 224) return true // multicast/reserved
   return false
@@ -217,19 +240,15 @@ export async function assertPublicUrl(url: URL, signal?: AbortSignal): Promise<v
   if (host === "169.254.169.254" || host.endsWith(".metadata.google.internal")) {
     throw new Error(`Refusing to fetch metadata endpoint "${host}"`)
   }
-  // Literal IPs.
-  if (/^[\d.]+$/.test(host)) {
-    if (isPrivateAddress(host)) throw new Error(`Refusing to fetch private address "${host}"`)
-    return
-  }
-  if (host.includes(":") && !host.includes(".")) {
+  // Literal IPs (IPv4 dotted, or IPv6 in brackets — colons only occur there).
+  if (/^[\d.]+$/.test(host) || host.includes(":")) {
     if (isPrivateAddress(host)) throw new Error(`Refusing to fetch private address "${host}"`)
     return
   }
   // DNS: reject if ANY resolved address is private (guards rebinding).
   const addresses = await withAbort(lookupAddresses(host), signal)
   if (addresses.length === 0) {
-    throw new Error(`Could not resolve host "${host}"`)
+    throw new Error(`Could not resolve host "${host}" for ${url.href}`)
   }
   for (const addr of addresses) {
     if (isPrivateAddress(addr)) {
@@ -238,15 +257,29 @@ export async function assertPublicUrl(url: URL, signal?: AbortSignal): Promise<v
   }
 }
 
+/** Build a TextDecoder for the charset declared in a content-type header, falling back to UTF-8. */
+function makeDecoder(contentType: string): InstanceType<typeof TextDecoder> {
+  const match = /charset=["']?([^;"'\s]+)/i.exec(contentType)
+  if (match) {
+    try {
+      return new TextDecoder(match[1])
+    } catch {
+      /* Unknown or unsupported label — fall back to UTF-8. */
+    }
+  }
+  return new TextDecoder()
+}
+
 /** Read a fetch body as text, capping at `maxBytes`. Returns {text, truncated}. */
 async function readBody(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
   signal?: AbortSignal,
+  contentType = "",
 ): Promise<{ text: string; truncated: boolean }> {
   if (!body) return { text: "", truncated: false }
   const reader = body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = makeDecoder(contentType)
   let text = ""
   let total = 0
   let truncated = false
@@ -261,7 +294,7 @@ async function readBody(
         // Decode the portion that fits within the cap.
         const over = total - maxBytes
         const slice = value.subarray(0, Math.max(0, value.byteLength - over))
-        text += decoder.decode(slice, { stream: false })
+        text += decoder.decode(slice, { stream: true })
         break
       }
       text += decoder.decode(value, { stream: true })
@@ -273,12 +306,126 @@ async function readBody(
       /* ignore */
     }
   }
+  // Flush any partial multi-byte sequence held by the streaming decoder, and
+  // drop a leading byte-order mark so it never ends up in the output.
+  text += decoder.decode()
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
   return { text, truncated }
+}
+
+/** Content types that are HTML and can be parsed as markup. */
+const HTML_CONTENT_TYPE_RE = /text\/html|application\/xhtml\+xml/i
+
+/** Content types carrying JSON (application/json, text/json, application/ld+json, …). */
+const JSON_CONTENT_TYPE_RE = /(?:^|[/+])json(?:$|[;\s+])/i
+
+/**
+ * Content types that are (almost) always binary. Used to reject obvious
+ * binaries before downloading them; anything else is sniffed after decoding
+ * (see {@link looksBinary}).
+ */
+const BINARY_CONTENT_TYPE_RE =
+  /pdf|postscript|octet-stream|^image\/(?!svg\+xml)|^(?:video|audio|font|model)\/|\bzip\b|gzip|\brar\b|\b7z\b|\btar\b|bzip2|\bxz\b|wasm|protobuf|epub|\bapk\b|\bjar\b|\bdmg\b|officedocument|msword|excel|powerpoint|openxmlformats|java-serialized|x-msdownload|x-executable|x-mach-/i
+
+/** True when a declared content type is (almost certainly) binary. */
+function isBinaryContentType(contentType: string): boolean {
+  return contentType !== "" && BINARY_CONTENT_TYPE_RE.test(contentType)
+}
+
+/**
+ * True when decoded text looks like binary rather than human-readable text:
+ * NUL bytes, or a high share of replacement/control characters.
+ */
+export function looksBinary(text: string): boolean {
+  if (text.includes("\0")) return true
+  const sample = text.slice(0, 8192)
+  if (sample.length === 0) return false
+  let bad = 0
+  for (let i = 0; i < sample.length; i++) {
+    const code = sample.charCodeAt(i)
+    if (code === 0xfffd || (code < 32 && code !== 9 && code !== 10 && code !== 13)) bad++
+  }
+  return bad / sample.length > 0.3
+}
+
+/** True when text starts like an HTML document (used when no content-type was sent). */
+function looksLikeHtml(text: string): boolean {
+  return /^\s*(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<!--)/i.test(text)
+}
+
+/** Pretty-print JSON text, falling back to the raw text when it does not parse. */
+function prettyJson(text: string): string {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2)
+  } catch {
+    return text
+  }
+}
+
+/** Escape text for safe inclusion in an HTML document. */
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+/**
+ * Wrap plain text (JSON, plain text, XML, …) in a minimal HTML document with a
+ * single `<pre><code>` block, so the markdown pipeline preserves it verbatim
+ * inside a fenced code block instead of mangling or rejecting it. The `<code>`
+ * child is required: turndown only treats a `<pre>` as a code block when its
+ * first child is `<code>` — otherwise the content is escaped as plain text.
+ */
+function wrapTextDocument(text: string): string {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><pre><code>${escapeHtmlText(text)}</code></pre></body></html>`
+}
+
+/** Flatten an unknown thrown value to a message string. */
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+/**
+ * Classify a successful response by content type and produce the HTML text
+ * for the simplification pipeline: HTML passes through unchanged, JSON is
+ * pretty-printed, other textual content is wrapped in a <pre> document, and
+ * binary content is rejected with a clear error.
+ */
+async function readResponse(
+  response: Response,
+  url: URL,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<{ html: string; truncated: boolean }> {
+  const type = (response.headers.get("content-type") ?? "").trim()
+
+  if (HTML_CONTENT_TYPE_RE.test(type)) {
+    const { text, truncated } = await readBody(response.body, maxBytes, signal, type)
+    return { html: text, truncated }
+  }
+
+  if (isBinaryContentType(type)) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`Unsupported content type "${type}" at ${url.href} — binary content cannot be simplified`)
+  }
+
+  const { text, truncated } = await readBody(response.body, maxBytes, signal, type)
+  if (looksBinary(text)) {
+    throw new Error(`Unsupported content at ${url.href} — the response body is binary, not text`)
+  }
+  // No usable content type: keep the old lenient behaviour for obvious HTML.
+  if (!type && looksLikeHtml(text)) {
+    return { html: text, truncated }
+  }
+  const body = JSON_CONTENT_TYPE_RE.test(type) ? prettyJson(text) : text
+  return { html: wrapTextDocument(body), truncated }
 }
 
 /**
  * Fetch a URL following redirects with an absolute cap, enforcing SSRF rules
- * on every hop. Returns the final HTML text and resolved URL.
+ * on every hop. Returns the final HTML text and resolved URL. HTML responses
+ * pass through unchanged; other textual formats (JSON, plain text, XML) are
+ * wrapped so simplification preserves them verbatim; binary content is
+ * rejected with a clear error.
  */
 export async function fetchHtml(
   url: string,
@@ -289,51 +436,73 @@ export async function fetchHtml(
   const maxRedirects = pickPositiveInt(options.maxRedirects, DEFAULT_MAX_REDIRECTS)
   const userAgent = readString(options.userAgent) ?? DEFAULT_USER_AGENT
 
-  let current = new URL(url)
+  let current: URL
+  try {
+    current = new URL(url)
+  } catch {
+    throw new Error(`Invalid URL "${url}"`)
+  }
+  if (options.signal?.aborted) throw options.signal.reason ?? new Error("The web search was aborted")
+
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs)
   const onOuterAbort = () => controller.abort(options.signal?.reason)
   options.signal?.addEventListener("abort", onOuterAbort, { once: true })
 
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      await withAbort(assertPublicUrl(current, controller.signal), controller.signal)
+      // Per-request timeout: every hop (including its body read) gets a fresh
+      // budget, so slow-but-progressing redirect chains are not cut off.
+      const timer = setTimeout(
+        () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms fetching ${current.href}`)),
+        timeoutMs,
+      )
+      try {
+        await withAbort(assertPublicUrl(current, controller.signal), controller.signal)
 
-      const response = await fetch(current, {
-        redirect: "manual",
-        signal: controller.signal,
-        headers: {
-          "user-agent": userAgent,
-          accept: "text/html,application/xhtml+xml",
-          "accept-language": "en, *;q=0.5",
-        },
-      })
+        let response: Response
+        try {
+          response = await fetch(current, {
+            redirect: "manual",
+            signal: controller.signal,
+            headers: {
+              "user-agent": userAgent,
+              accept: "text/html,application/xhtml+xml",
+              "accept-language": "en, *;q=0.5",
+            },
+          })
+        } catch (error) {
+          // Timeouts and outer aborts already carry context in their reason.
+          if (controller.signal.aborted) throw error
+          throw new Error(`Fetch failed for ${current.href}: ${errorMessage(error)}`)
+        }
 
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get("location")
-        if (!location) return { html: "", url: current.href, truncated: false }
-        const next = new URL(location, current)
-        await response.body?.cancel().catch(() => {})
-        current = next
-        continue
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get("location")
+          await response.body?.cancel().catch(() => {})
+          if (!location) return { html: "", url: current.href, truncated: false }
+          let next: URL
+          try {
+            next = new URL(location, current)
+          } catch {
+            throw new Error(`Invalid redirect location "${location}" from ${current.href}`)
+          }
+          current = next
+          continue
+        }
+
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {})
+          throw new Error(`HTTP ${response.status} ${response.statusText}`)
+        }
+
+        const { html, truncated } = await readResponse(response, current, maxBytes, controller.signal)
+        return { html, url: current.href, truncated }
+      } finally {
+        clearTimeout(timer)
       }
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} ${response.statusText}`)
-      }
-
-      const type = response.headers.get("content-type") ?? ""
-      if (type && !/text\/html|application\/xhtml\+xml/i.test(type)) {
-        await response.body?.cancel().catch(() => {})
-        return { html: "", url: current.href, truncated: false }
-      }
-
-      const { text, truncated } = await readBody(response.body, maxBytes, controller.signal)
-      return { html: text, url: current.href, truncated }
     }
     throw new Error(`Too many redirects (${maxRedirects})`)
   } finally {
-    clearTimeout(timer)
     options.signal?.removeEventListener("abort", onOuterAbort)
   }
 }
@@ -435,17 +604,19 @@ function mainContent($: CheerioAPI, candidates: Cheerio<Element>): Element | und
  * Turn raw HTML into a SIMPLIFIED MARKDOWN VERSION of the page: the main
  * content, stripped of chrome, scripts, and markup, capped at `maxChars`.
  * This is not a summary — it is the page's own content, just readable.
+ *
+ * Never throws: pages too pathological for the DOM/markdown pipeline (e.g.
+ * extremely deep nesting can overflow the recursive converter's stack) fall
+ * back to plain tag-stripped text.
  */
 export function simplifyHtml(html: string, maxChars: number = DEFAULT_MAX_CONTENT): string {
   if (!html || !html.trim()) return ""
-  const $ = load(html)
-
-  const candidates = $("article, main, [role='main'], .content, #content, .post, .entry, .article, body")
-  const rootEl = mainContent($, candidates)
-  const source = rootEl ? $(rootEl) : $("body")
-  // Turndown keeps <img> as markdown images; drop them (noise for LLM text).
-  source.find("img, picture, svg, iframe, video, audio, canvas").remove()
-  let md = turndown.turndown(source.html() ?? "")
+  let md: string
+  try {
+    md = convertToMarkdown(html)
+  } catch {
+    md = stripAllTags(html)
+  }
 
   // Collapse excessive whitespace and blank lines.
   md = md.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim()
@@ -456,6 +627,31 @@ export function simplifyHtml(html: string, maxChars: number = DEFAULT_MAX_CONTEN
     md = `${md}\n… (content truncated)`
   }
   return md
+}
+
+/** Runs the HTML → markdown pipeline: pick main content, strip noise, convert. */
+function convertToMarkdown(html: string): string {
+  const $ = load(html)
+  const candidates = $("article, main, [role='main'], .content, #content, .post, .entry, .article, body")
+  const rootEl = mainContent($, candidates)
+  const source = rootEl ? $(rootEl) : $("body")
+  // Turndown keeps <img> as markdown images; drop them (noise for LLM text).
+  source.find("img, picture, svg, iframe, video, audio, canvas").remove()
+  return turndown.turndown(source.html() ?? "")
+}
+
+/**
+ * Last-resort text extraction that never touches the DOM tree: strips tags
+ * with regexps over the raw string. Used when the regular pipeline overflows
+ * the stack on pathological markup.
+ */
+function stripAllTags(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
 }
 
 /**
@@ -529,19 +725,22 @@ export async function search(
     signal,
   )
 
-  const results: WebSearchResult[] = []
-  for (const hit of hits) {
-    let content = hit.snippet
-    if (options.fetchPages) {
-      content = await withAbort(fetchAndSimplify(hit, options, signal), signal)
-    }
-    results.push({
-      url: hit.url,
-      title: hit.title || hit.url,
-      content,
-      time: {},
-    })
-  }
+  // Fetch result pages in parallel; each fetch already falls back to its
+  // snippet on failure, and aborts propagate through withAbort.
+  const results: WebSearchResult[] = await Promise.all(
+    hits.map(async (hit): Promise<WebSearchResult> => {
+      let content = hit.snippet
+      if (options.fetchPages) {
+        content = await withAbort(fetchAndSimplify(hit, options, signal), signal)
+      }
+      return {
+        url: hit.url,
+        title: hit.title || hit.url,
+        content,
+        time: {},
+      }
+    }),
+  )
 
   if (results.length === 0) {
     results.push({

@@ -44,6 +44,25 @@ function htmlResponse(html) {
   }
 }
 
+/** Response with an explicit content-type (or none, when `contentType` is null). */
+function typedResponse(text, contentType, opts = {}) {
+  const bytes = opts.bytes ?? new TextEncoder().encode(text)
+  return {
+    ok: opts.ok ?? true,
+    status: opts.status ?? 200,
+    statusText: opts.statusText ?? "OK",
+    headers: {
+      get: (name) => (String(name).toLowerCase() === "content-type" ? contentType : null),
+    },
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes)
+        controller.close()
+      },
+    }),
+  }
+}
+
 function mockFetch(route) {
   globalThis.fetch = async (url) => {
     const href = String(url)
@@ -127,6 +146,24 @@ test("isPrivateAddress detects private and loopback ranges", () => {
   assert.equal(isPrivateAddress("8.8.8.8"), false)
   assert.equal(isPrivateAddress("93.184.216.34"), false)
   assert.equal(isPrivateAddress("2606:4700::1"), false)
+})
+
+test("isPrivateAddress catches bracketed IPv6 literals (SSRF bypass regression)", () => {
+  // URLs keep the brackets in `hostname`; these all used to slip through.
+  assert.equal(isPrivateAddress("[::1]"), true)
+  assert.equal(isPrivateAddress("[::]"), true)
+  assert.equal(isPrivateAddress("[fe80::1]"), true)
+  assert.equal(isPrivateAddress("[fd12::1]"), true)
+  // IPv4-mapped IPv6 in both dotted and hextet form (URL normalizes the latter).
+  assert.equal(isPrivateAddress("[::ffff:127.0.0.1]"), true)
+  assert.equal(isPrivateAddress("[::ffff:7f00:1]"), true)
+  assert.equal(isPrivateAddress("::ffff:10.0.0.1"), true)
+  assert.equal(isPrivateAddress("::ffff:a9fe:a9fe"), true) // 169.254.169.254
+  // Zone ids must not hide the real address either.
+  assert.equal(isPrivateAddress("[fe80::1%25eth0]"), true)
+  // Public IPv6 literals still pass.
+  assert.equal(isPrivateAddress("[2606:4700::1]"), false)
+  assert.equal(isPrivateAddress("[2001:4860:4860::8888]"), false)
 })
 
 test("decodeDuckDuckGoUrl unwraps redirects and leaves plain URLs", () => {
@@ -370,4 +407,130 @@ test("v2 web-simplify throws on private addresses", async () => {
     () => registered.get("web-simplify").execute({ url: "http://127.0.0.1/admin" }, v2ToolContext()),
     /private|loopback|SSRF|public/i,
   )
+})
+
+/* ------------------------------------------------------------------ *
+ * Robustness regressions: content types, crashes, error context
+ * ------------------------------------------------------------------ */
+
+async function simplifyTool(options = {}) {
+  const hooks = await plugin.server({}, options)
+  return (url, signal = new AbortController().signal) =>
+    hooks.tool["web-simplify"].execute({ url }, { abort: signal })
+}
+
+test("web-simplify returns JSON content pretty-printed instead of failing", async () => {
+  mockFetch(() => typedResponse('{"b":2,"a":[1,2]}', "application/json"))
+  const simplify = await simplifyTool({ maxContent: 2000 })
+  const result = await simplify("https://example.com/data.json")
+  assert.match(result, /"b": 2/)
+  assert.match(result, /"a": \[/)
+  assert.match(result, /```/) // preserved verbatim inside a fenced block
+})
+
+test("web-simplify returns plain text content verbatim", async () => {
+  mockFetch(() => typedResponse("first line\nsecond & <third> line", "text/plain"))
+  const simplify = await simplifyTool({ maxContent: 2000 })
+  const result = await simplify("https://example.com/notes.txt")
+  assert.match(result, /first line/)
+  assert.match(result, /second & <third> line/)
+})
+
+test("web-simplify keeps XML/RSS as text instead of rejecting it", async () => {
+  mockFetch(() => typedResponse("<rss><channel><title>Feed Title Here</title></channel></rss>", "application/rss+xml"))
+  const simplify = await simplifyTool({ maxContent: 2000 })
+  const result = await simplify("https://example.com/feed.xml")
+  assert.match(result, /Feed Title Here/)
+})
+
+test("web-simplify rejects binary content types with a clear error", async () => {
+  mockFetch(() => typedResponse("%PDF-1.7 ...", "application/pdf"))
+  const simplify = await simplifyTool()
+  await assert.rejects(() => simplify("https://example.com/doc.pdf"), /unsupported content type/i)
+})
+
+test("web-simplify rejects binary bodies even without a content type", async () => {
+  const bytes = new Uint8Array([0x41, 0x00, 0x42, 0x00, 0x00, 0x00, 0x43, 0x00])
+  mockFetch(() => typedResponse("", null, { bytes }))
+  const simplify = await simplifyTool()
+  await assert.rejects(() => simplify("https://example.com/mystery"), /binary/i)
+})
+
+test("fetchHtml still simplifies HTML when no content type was sent", async () => {
+  mockFetch(() => typedResponse("<!DOCTYPE html><html><body><main><p>markup survives</p></main></body></html>", null))
+  const simplify = await simplifyTool()
+  const result = await simplify("https://example.com/untagged")
+  assert.match(result, /markup survives/)
+})
+
+test("web-simplify decodes non-UTF-8 charsets from the content type", async () => {
+  // "café naïve" encoded as ISO-8859-1 bytes.
+  const bytes = new Uint8Array([0x63, 0x61, 0x66, 0xe9, 0x20, 0x6e, 0x61, 0xef, 0x76, 0x65])
+  mockFetch(() => typedResponse("", "text/html; charset=iso-8859-1", { bytes }))
+  const simplify = await simplifyTool()
+  const result = await simplify("https://example.com/latin1")
+  assert.match(result, /café naïve/)
+})
+
+test("simplifyHtml never crashes on pathologically deep markup", () => {
+  const deep = "<div>".repeat(20000) + "deep content" + "</div>".repeat(20000)
+  const md = simplifyHtml(deep, 500)
+  assert.equal(typeof md, "string")
+  assert.match(md, /deep content/)
+})
+
+test("web-simplify reports invalid URLs with the offending input", async () => {
+  const simplify = await simplifyTool()
+  await assert.rejects(() => simplify("not a url at all"), /invalid url/i)
+})
+
+test("web-simplify wraps network errors with the failing URL", async () => {
+  mockFetch(() => {
+    throw new TypeError("fetch failed")
+  })
+  const simplify = await simplifyTool()
+  await assert.rejects(
+    () => simplify("https://example.com/boom"),
+    /Fetch failed for https:\/\/example\.com\/boom: fetch failed/,
+  )
+})
+
+test("web-simplify refuses bracketed IPv6 loopback before any fetch (SSRF regression)", async () => {
+  mockFetch(() => {
+    throw new Error("fetch must not be called")
+  })
+  const simplify = await simplifyTool()
+  await assert.rejects(() => simplify("http://[::1]:1/"), /private address/i)
+  await assert.rejects(() => simplify("http://[::ffff:127.0.0.1]:1/"), /private address/i)
+})
+
+test("fetchHtml honours an already-aborted signal without fetching", async () => {
+  const { fetchHtml } = await import("../dist/index.js")
+  const ac = new AbortController()
+  ac.abort(new Error("already aborted"))
+  mockFetch(() => {
+    throw new Error("fetch must not be called")
+  })
+  await assert.rejects(
+    () => fetchHtml("https://example.com/never", { signal: ac.signal }),
+    /already aborted/i,
+  )
+})
+
+test("normalizeOptions treats string falsies for fetchPages as false", () => {
+  assert.equal(normalizeOptions({ fetchPages: "false" }).fetchPages, false)
+  assert.equal(normalizeOptions({ fetchPages: "0" }).fetchPages, false)
+  assert.equal(normalizeOptions({ fetchPages: "no" }).fetchPages, false)
+  assert.equal(normalizeOptions({ fetchPages: true }).fetchPages, true)
+  assert.equal(normalizeOptions({}).fetchPages, true)
+})
+
+test("search falls back to snippets when a result page is binary", async () => {
+  mockFetch((href) => {
+    if (href.startsWith(DUCKDUCKGO_URL)) return htmlResponse(SAMPLE_RESULTS)
+    return typedResponse("%PDF-1.4 ...", "application/pdf")
+  })
+  const results = await search("hello", { maxResults: 2, maxContent: 500 })
+  assert.equal(results[0].content, "Some snippet text.")
+  assert.equal(results[1].content, "Another snippet.")
 })

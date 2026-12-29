@@ -22,7 +22,11 @@ One package supports **both OpenCode 1.x (v1 plugin API) and OpenCode 2.x
 - Searches [DuckDuckGo](https://duckduckgo.com) (no API key).
 - Fetches pages and returns a simplified, readable Markdown version — full
   substance, **not a summary**.
-- SSRF-safe: blocks private, loopback, link-local, and cloud-metadata targets,
+- Works beyond HTML: JSON APIs, plain text, and XML/RSS feeds are returned
+  verbatim inside code fences. Binary content (PDFs, images, archives) is
+  rejected with a clear error instead of failing mysteriously.
+- SSRF-safe: blocks private, loopback, link-local, and cloud-metadata targets
+  (including IPv6 literal forms like `[::1]` and IPv4-mapped addresses),
   validates every redirect hop, caps page size and timeouts.
 - No JavaScript is executed — pages are parsed as static text.
 - Configurable result count, content length, page size, timeout, redirects.
