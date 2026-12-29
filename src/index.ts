@@ -1,20 +1,26 @@
 /**
  * opencode-websearch-localllm
  *
- * A self-contained web search plugin for OpenCode (v1 plugin API). It searches
- * DuckDuckGo itself, fetches the result pages, and hands back a SIMPLIFIED
- * MARKDOWN VERSION of each page — not a summary. Because no remote LLM
- * endpoint is involved, it works with ANY model opencode has loaded,
- * including local ones (llama.cpp, Ollama, etc.).
+ * A self-contained web search plugin for OpenCode. It searches DuckDuckGo
+ * itself, fetches the result pages, and hands back a SIMPLIFIED MARKDOWN
+ * VERSION of each page — not a summary. Because no remote LLM endpoint is
+ * involved, it works with ANY model opencode has loaded, including local
+ * ones (llama.cpp, Ollama, etc.).
  *
- * It registers a custom tool named `websearch` (which overrides the built-in
- * cloud-backed tool) so the search runs entirely on the plugin side.
+ * One module supports both OpenCode plugin APIs:
+ *  - v1 (`@opencode-ai/plugin`): the `server` entry point returns the
+ *    `web-search` / `web-simplify` tool map.
+ *  - v2 (`@opencode/plugin`): the `setup` entry point registers the same
+ *    tools via `ctx.tool.transform`.
+ * Each host runs the entry point it implements and ignores the other, so the
+ * same file loads on OpenCode 1.x and 2.x.
  */
 
 import { load, type CheerioAPI, type Cheerio } from "cheerio"
 import TurndownService from "turndown"
 import type { Element } from "domhandler"
 import { tool, type PluginInput } from "@opencode-ai/plugin"
+import type { Plugin as V2Plugin } from "@opencode/plugin"
 
 /** Default number of search results returned per query. */
 export const DEFAULT_MAX_RESULTS = 5
@@ -558,14 +564,50 @@ export function toContent(results: readonly WebSearchResult[]): string {
 }
 
 /* ------------------------------------------------------------------ *
- * Plugin (OpenCode v1 plugin API)
+ * Plugin (OpenCode v1 + v2 plugin APIs)
  * ------------------------------------------------------------------ */
 
+/** Shared `web-search` tool description, used by both API registrations. */
+const WEB_SEARCH_DESCRIPTION =
+  "Search the web and return simplified Markdown of the result pages (not summaries). " +
+  "Use this tool to access up-to-date information beyond the model's knowledge cutoff. " +
+  "After answering, include a 'Sources:' section with the relevant URLs."
+
+/** Shared `web-simplify` tool description, used by both API registrations. */
+const WEB_SIMPLIFY_DESCRIPTION =
+  "Fetch a single URL and return a SIMPLIFIED MARKDOWN version of the page's actual content — NOT a summary. " +
+  "The full readable text of the page is preserved with very minimal information loss; only boilerplate " +
+  "(scripts, styles, navigation, forms, images) is stripped. Prefer this over webfetch when you want the " +
+  "page's complete substance rather than a condensed digest. Use web-search to discover URLs first."
+
+/** JSON Schema for the `web-search` tool input (OpenCode v2). */
+const WEB_SEARCH_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    query: { type: "string", minLength: 1, description: "The web search query" },
+  },
+  required: ["query"],
+  additionalProperties: false,
+}
+
+/** JSON Schema for the `web-simplify` tool input (OpenCode v2). */
+const WEB_SIMPLIFY_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    url: {
+      type: "string",
+      minLength: 1,
+      description: "The absolute URL to fetch and simplify (e.g. https://example.com/page)",
+    },
+  },
+  required: ["url"],
+  additionalProperties: false,
+}
+
 /**
- * OpenCode v1 plugin: `{ server }` is the module's default export, where
- * `server` is an async function returning hooks. We register a custom
- * `web-search` tool so the model (any provider, including llama.cpp) can search
- * the web without a cloud-backed search endpoint.
+ * OpenCode v1 plugin entry point: `server` is an async function returning
+ * hooks, including the `web-search` / `web-simplify` tool map. OpenCode 1.x
+ * hosts call this and ignore the v2 `setup` entry point below.
  */
 async function server(_input: PluginInput, options?: WebsearchOptionsRecord): Promise<{ tool: { "web-search": ReturnType<typeof tool>; "web-simplify": ReturnType<typeof tool> } }> {
   const opts = normalizeOptions((options ?? {}) as WebsearchOptions)
@@ -573,10 +615,7 @@ async function server(_input: PluginInput, options?: WebsearchOptionsRecord): Pr
   return {
     tool: {
       "web-search": tool({
-        description:
-          "Search the web and return simplified Markdown of the result pages (not summaries). " +
-          "Use this tool to access up-to-date information beyond the model's knowledge cutoff. " +
-          "After answering, include a 'Sources:' section with the relevant URLs.",
+        description: WEB_SEARCH_DESCRIPTION,
         args: {
           query: tool.schema.string().min(1).describe("The web search query"),
         },
@@ -586,11 +625,7 @@ async function server(_input: PluginInput, options?: WebsearchOptionsRecord): Pr
         },
       }),
       "web-simplify": tool({
-        description:
-          "Fetch a single URL and return a SIMPLIFIED MARKDOWN version of the page's actual content — NOT a summary. " +
-          "The full readable text of the page is preserved with very minimal information loss; only boilerplate " +
-          "(scripts, styles, navigation, forms, images) is stripped. Prefer this over webfetch when you want the " +
-          "page's complete substance rather than a condensed digest. Use web-search to discover URLs first.",
+        description: WEB_SIMPLIFY_DESCRIPTION,
         args: {
           url: tool.schema.string().min(1).describe("The absolute URL to fetch and simplify (e.g. https://example.com/page)"),
         },
@@ -602,7 +637,45 @@ async function server(_input: PluginInput, options?: WebsearchOptionsRecord): Pr
   }
 }
 
+/**
+ * OpenCode v2 plugin entry point: registers the same two tools through
+ * `ctx.tool.transform`. Options arrive via `ctx.options`. OpenCode 2.x hosts
+ * call this and ignore the v1 `server` entry point above.
+ */
+async function setup(ctx: V2Plugin.Context): Promise<void> {
+  const opts = normalizeOptions((ctx.options ?? {}) as WebsearchOptions)
+
+  await ctx.tool.transform((editor) => {
+    editor.add({
+      name: "web-search",
+      description: WEB_SEARCH_DESCRIPTION,
+      input: WEB_SEARCH_INPUT_SCHEMA,
+      async execute(input, context) {
+        const { query } = input as { query: string }
+        const results = await search(query, opts, context.signal)
+        return { content: toContent(results) }
+      },
+    })
+    editor.add({
+      name: "web-simplify",
+      description: WEB_SIMPLIFY_DESCRIPTION,
+      input: WEB_SIMPLIFY_INPUT_SCHEMA,
+      async execute(input, context) {
+        const { url } = input as { url: string }
+        return { content: await simplifyUrl(url, opts, context.signal) }
+      },
+    })
+  })
+}
+
+/**
+ * Dual-API default export. OpenCode 1.x reads `server`; OpenCode 2.x reads
+ * `setup` (the shape `Plugin.define` produces, without the runtime import —
+ * `define` is the identity function). Each host ignores the entry point it
+ * does not implement, so one file supports both plugin APIs.
+ */
 export default {
   id: "websearch",
+  setup,
   server,
 }

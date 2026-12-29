@@ -51,6 +51,41 @@ function mockFetch(route) {
   }
 }
 
+/** Minimal stand-in for the OpenCode v2 plugin context, capturing registered tools. */
+function mockV2Context(options = {}) {
+  const registered = new Map()
+  const editor = {
+    list: () => [...registered.values()],
+    get: (id) => registered.get(id),
+    namespace: () => {},
+    add: (t) => registered.set(t.name, t),
+    update: (id, update) => {
+      const t = registered.get(id)
+      if (t) update(t)
+    },
+    remove: (id) => registered.delete(id),
+  }
+  return {
+    registered,
+    ctx: {
+      options,
+      tool: {
+        transform: async (cb) => {
+          cb(editor)
+          return { dispose: async () => {} }
+        },
+        reload: async () => {},
+        list: async () => [...registered.values()],
+        hook: async () => ({ dispose: async () => {} }),
+      },
+    },
+  }
+}
+
+function v2ToolContext() {
+  return { signal: new AbortController().signal }
+}
+
 test("pickPositiveInt falls back on invalid input", () => {
   assert.equal(pickPositiveInt("5", 3), 5)
   assert.equal(pickPositiveInt(7, 3), 7)
@@ -263,5 +298,76 @@ test("web-simplify throws when no readable content", async () => {
   await assert.rejects(
     () => hooks.tool["web-simplify"].execute({ url: "https://example.com/empty" }, { abort: new AbortController().signal }),
     /readable content|extract/i,
+  )
+})
+
+/* ------------------------------------------------------------------ *
+ * OpenCode v2 plugin API (setup entry point)
+ * ------------------------------------------------------------------ */
+
+test("plugin default export supports both v1 and v2 entry points", () => {
+  assert.equal(plugin.id, "websearch")
+  assert.equal(typeof plugin.server, "function")
+  assert.equal(typeof plugin.setup, "function")
+})
+
+test("v2 setup registers web-search and web-simplify tools", async () => {
+  const { ctx, registered } = mockV2Context()
+  await plugin.setup(ctx)
+  assert.deepEqual([...registered.keys()].sort(), ["web-search", "web-simplify"])
+
+  const search = registered.get("web-search")
+  assert.ok(search.description.length > 0)
+  assert.equal(search.input.type, "object")
+  assert.equal(search.input.properties.query.type, "string")
+  assert.deepEqual(search.input.required, ["query"])
+
+  const simplify = registered.get("web-simplify")
+  assert.match(simplify.description, /NOT a summary/)
+  assert.equal(simplify.input.properties.url.type, "string")
+  assert.deepEqual(simplify.input.required, ["url"])
+})
+
+test("v2 web-search execute returns simplified content", async () => {
+  mockFetch((href) => {
+    if (href.startsWith(DUCKDUCKGO_URL)) return htmlResponse(SAMPLE_RESULTS)
+    return htmlResponse(`<html><body><main><h1>Page</h1><p>Full content here.</p></main></body></html>`)
+  })
+  const { ctx, registered } = mockV2Context({ maxResults: 2, maxContent: 500 })
+  await plugin.setup(ctx)
+  const result = await registered.get("web-search").execute({ query: "hello" }, v2ToolContext())
+  assert.equal(typeof result.content, "string")
+  assert.match(result.content, /## Example/)
+  assert.match(result.content, /Full content here\./)
+})
+
+test("v2 web-search honours ctx.options", async () => {
+  mockFetch((href) => {
+    if (href.startsWith(DUCKDUCKGO_URL)) return htmlResponse(SAMPLE_RESULTS)
+    return htmlResponse(`<html><body><main><p>x</p></main></body></html>`)
+  })
+  const { ctx, registered } = mockV2Context({ maxResults: 1, fetchPages: false })
+  await plugin.setup(ctx)
+  const result = await registered.get("web-search").execute({ query: "hello" }, v2ToolContext())
+  assert.match(result.content, /## Example/)
+  assert.doesNotMatch(result.content, /## Other/)
+})
+
+test("v2 web-simplify execute returns simplified markdown", async () => {
+  mockFetch(() => htmlResponse(`<html><body><main><h1>My Page</h1><p>Real content here.</p></main><nav>links</nav></body></html>`))
+  const { ctx, registered } = mockV2Context({ maxContent: 1000 })
+  await plugin.setup(ctx)
+  const result = await registered.get("web-simplify").execute({ url: "https://example.com/article" }, v2ToolContext())
+  assert.match(result.content, /Real content here\./)
+  assert.doesNotMatch(result.content, /links/)
+})
+
+test("v2 web-simplify throws on private addresses", async () => {
+  mockFetch(() => htmlResponse("<html><body>should not be reached</body></html>"))
+  const { ctx, registered } = mockV2Context()
+  await plugin.setup(ctx)
+  await assert.rejects(
+    () => registered.get("web-simplify").execute({ url: "http://127.0.0.1/admin" }, v2ToolContext()),
+    /private|loopback|SSRF|public/i,
   )
 })

@@ -8,13 +8,16 @@ Because no remote LLM endpoint is involved, it works with **any model opencode
 has loaded**, including local ones (llama.cpp, Ollama, vLLM, LM Studio, …).
 You don't need a DeepSeek, Anthropic, OpenAI, or cloud search API key.
 
-It exposes two tools via the OpenCode **v1 plugin API** — **no MCP server
+It exposes two tools via the OpenCode **plugin API** — **no MCP server
 required**:
 
 | Tool             | Purpose                                                        |
 | ---------------- | -------------------------------------------------------------- |
 | `web-search`     | Search DuckDuckGo and return simplified Markdown of the top hits. |
 | `web-simplify`   | Fetch one URL and return a simplified Markdown version of the page. |
+
+One package supports **both OpenCode 1.x (v1 plugin API) and OpenCode 2.x
+(v2 plugin API)** — see [v1 + v2 support](#opencode-v1--v2-support).
 
 - Searches [DuckDuckGo](https://duckduckgo.com) (no API key).
 - Fetches pages and returns a simplified, readable Markdown version — full
@@ -41,20 +44,53 @@ nav, forms, images) stripped.
 
 ## Requirements
 
-- **OpenCode 1.x** with the v1 plugin API (`@opencode-ai/plugin`).
+- **OpenCode 1.18.29+** (v1 plugin API, object entrypoint) **or OpenCode
+  2.x** (v2 plugin API) — the same package serves both.
 - Node.js 22.14+ (OpenCode's runtime already provides `fetch`).
+
+## OpenCode v1 + v2 support
+
+The module's default export implements both plugin APIs, following the
+[official dual-support pattern](https://opencode.ai/docs/build/plugins/migrate-v1#support-v1-and-v2-from-one-package):
+
+- `server(input, options)` — the **v1** entrypoint. OpenCode 1.x calls it and
+  receives the `web-search` / `web-simplify` tool map.
+- `setup(ctx)` — the **v2** entrypoint. OpenCode 2.x calls it and registers
+  the same two tools through `ctx.tool.transform`, reading options from
+  `ctx.options`.
+
+Each host runs the entrypoint it implements and ignores the other, so no
+configuration of the plugin itself is needed per version — only the config
+key differs (`plugin` in v1, `plugins` in v2; v2 also normalizes the v1 form
+automatically). The v2 SDK (`@opencode/plugin`) is used for types only, so
+the compiled plugin has no v2 runtime dependency and loads identically on
+both hosts.
 
 ## Install from npm
 
-Add the published package to the `plugin` array in your OpenCode config —
+Add the published package to the plugin array in your OpenCode config —
 opencode installs it from the npm registry automatically (its dependencies,
 `cheerio` and `turndown`, are pulled in with it):
 
 ```jsonc
+// OpenCode 1.x
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
     ["opencode-websearch-localllm", { "maxResults": 5, "maxContent": 8000 }]
+  ]
+}
+```
+
+```jsonc
+// OpenCode 2.x
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode-websearch-localllm",
+      "options": { "maxResults": 5, "maxContent": 8000 }
+    }
   ]
 }
 ```
@@ -93,6 +129,16 @@ your config directory's `package.json` so opencode can resolve them (it runs
 }
 ```
 
+`@opencode/plugin` (the v2 SDK) is **not** needed here: it is imported for
+types only and erased from the compiled output, so the same file loads on
+OpenCode 1.x and 2.x.
+
+On **OpenCode 2.x**, local plugins are discovered from `.opencode/plugins/`
+(project) and configured local paths must name directories. To load a source
+build on v2, place it as `index.js` inside a plugin directory instead, e.g.
+`~/.config/opencode/plugins/websearch/index.js`, or point the `plugins`
+config at that directory.
+
 Then restart OpenCode (start a fresh session, or exit and reopen the TUI) so it
 picks up the new plugin file.
 
@@ -104,8 +150,10 @@ picks up the new plugin file.
 
 ## Configure
 
-Options are passed via the plugin entry in the `plugin` array
-(`["opencode-websearch-localllm", { ... }]`):
+Options are passed via the plugin entry in your config — the v1 tuple form
+(`["opencode-websearch-localllm", { ... }]`) or the v2 object form
+(`{ "package": "opencode-websearch-localllm", "options": { ... } }`). Both
+APIs receive the same options:
 
 ```jsonc
 {
@@ -148,7 +196,9 @@ npm test            # builds, then runs node --test
 The plugin is a thin wrapper: pure helpers (`pickPositiveInt`,
 `normalizeOptions`, `isPrivateAddress`, `decodeDuckDuckGoUrl`, `parseResults`,
 `simplifyHtml`, `fetchAndSimplify`, `simplifyUrl`, `search`, `toContent`) are
-exported and covered by unit tests with a mocked `fetch`.
+exported and covered by unit tests with a mocked `fetch`. The tests exercise
+both entrypoints: the v1 `server` tool map and the v2 `setup` registration
+(via a mock v2 context), including options handling and SSRF refusal on each.
 
 ## License
 
